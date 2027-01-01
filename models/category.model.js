@@ -1,5 +1,6 @@
 
 import pool from '../config/db.js';
+import { createAdminActivityLog } from './adminActivityLog.model.js';
 
 export const getAllCategories = async () => {
   const result = await pool.query(
@@ -79,58 +80,203 @@ export const getAdminCategories = async (
   };
 };
 
-export const createCategory = async (name, slug, description) => {
-  const result = await pool.query(
-    `
-      INSERT INTO categories (
-        name,
-        slug,
-        description
-      )
-      VALUES ($1, $2, $3)
-      RETURNING *
-    `,
-    [name, slug, description]
-  );
+export const createCategory = async (name, slug, description, admin) => {
+  const client = await pool.connect();
 
-  return result.rows[0];
+  try {
+    await client.query('BEGIN');
+
+    const result = await client.query(
+      `
+        INSERT INTO categories (
+          name,
+          slug,
+          description
+        )
+        VALUES ($1, $2, $3)
+        RETURNING *
+      `,
+      [name, slug, description]
+    );
+
+    const category = result.rows[0];
+
+    await createAdminActivityLog(
+      {
+        adminId: admin.id,
+        adminName: admin.full_name,
+        adminEmail: admin.email,
+        adminRole: admin.admin_role_name,
+        action: 'category_created',
+        module: 'categories',
+        description: `Created the category "${category.name}".`,
+        targetId: category.id,
+        targetName: category.name,
+        metadata: {
+          slug: category.slug,
+        },
+      },
+      client
+    );
+
+    await client.query('COMMIT');
+
+    return category;
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally {
+    client.release();
+  }
 };
 
 export const updateCategory = async (
   id,
   name,
   slug,
-  description
+  description,
+  admin
 ) => {
-  const result = await pool.query(
-    `
-      UPDATE categories
-      SET
-        name = $1,
-        slug = $2,
-        description = $3,
-        updated_at = NOW()
-      WHERE id = $4
-      RETURNING *
-    `,
-    [name, slug, description, id]
-  );
+  const client = await pool.connect();
 
-  return result.rows[0];
+  try {
+    await client.query('BEGIN');
+
+    const existingResult = await client.query(
+      `
+        SELECT id, name, slug, description
+        FROM categories
+        WHERE id = $1
+        FOR UPDATE
+      `,
+      [id]
+    );
+
+    const existingCategory = existingResult.rows[0];
+
+    if (!existingCategory) {
+      await client.query('ROLLBACK');
+      return null;
+    }
+
+    const result = await client.query(
+      `
+        UPDATE categories
+        SET
+          name = $1,
+          slug = $2,
+          description = $3,
+          updated_at = NOW()
+        WHERE id = $4
+        RETURNING *
+      `,
+      [name, slug, description, id]
+    );
+
+    const category = result.rows[0];
+
+    await createAdminActivityLog(
+      {
+        adminId: admin.id,
+        adminName: admin.full_name,
+        adminEmail: admin.email,
+        adminRole: admin.admin_role_name,
+        action: 'category_updated',
+        module: 'categories',
+        description: `Updated the category "${existingCategory.name}".`,
+        targetId: category.id,
+        targetName: category.name,
+        metadata: {
+          previousValues: {
+            name: existingCategory.name,
+            slug: existingCategory.slug,
+            description: existingCategory.description,
+          },
+          newValues: {
+            name: category.name,
+            slug: category.slug,
+            description: category.description,
+          },
+        },
+      },
+      client
+    );
+
+    await client.query('COMMIT');
+
+    return category;
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally {
+    client.release();
+  }
 };
+export const updateCategoryStatus = async (id, isActive, admin) => {
+  const client = await pool.connect();
 
-export const updateCategoryStatus = async (id, isActive) => {
-  const result = await pool.query(
-    `
-      UPDATE categories
-      SET
-        is_active = $1,
-        updated_at = NOW()
-      WHERE id = $2
-      RETURNING *
-    `,
-    [isActive, id]
-  );
+  try {
+    await client.query('BEGIN');
 
-  return result.rows[0];
+    const existingResult = await client.query(
+      `
+        SELECT id, name, is_active
+        FROM categories
+        WHERE id = $1
+        FOR UPDATE
+      `,
+      [id]
+    );
+
+    const existingCategory = existingResult.rows[0];
+
+    if (!existingCategory) {
+      await client.query('ROLLBACK');
+      return null;
+    }
+
+    const result = await client.query(
+      `
+        UPDATE categories
+        SET
+          is_active = $1,
+          updated_at = NOW()
+        WHERE id = $2
+        RETURNING *
+      `,
+      [isActive, id]
+    );
+
+    const category = result.rows[0];
+
+    if (existingCategory.is_active !== isActive) {
+      await createAdminActivityLog(
+        {
+          adminId: admin.id,
+          adminName: admin.full_name,
+          adminEmail: admin.email,
+          adminRole: admin.admin_role_name,
+          action: isActive ? 'category_activated' : 'category_deactivated',
+          module: 'categories',
+          description: `${isActive ? 'Activated' : 'Deactivated'} the category "${category.name}".`,
+          targetId: category.id,
+          targetName: category.name,
+          metadata: {
+            previousStatus: existingCategory.is_active,
+            newStatus: isActive,
+          },
+        },
+        client
+      );
+    }
+
+    await client.query('COMMIT');
+
+    return category;
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally {
+    client.release();
+  }
 };
