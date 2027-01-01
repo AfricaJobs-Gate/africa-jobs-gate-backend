@@ -1,5 +1,6 @@
 
 import pool from '../config/db.js';
+import { createAdminActivityLog } from './adminActivityLog.model.js';
 
 export const getPendingOpportunities = async () => {
   const result = await pool.query(`
@@ -25,47 +26,126 @@ export const getPendingOpportunities = async () => {
 };
 
 
-export const approveOpportunity = async (id, adminId) => {
-  const result = await pool.query(
-    `
-      UPDATE opportunities
-      SET
-        status = 'approved',
-        reviewed_by = $2,
-        reviewed_at = NOW(),
-        rejection_reason = NULL,
-        updated_at = NOW()
-      WHERE id = $1
-        AND status = 'pending'
-      RETURNING *
-    `,
-    [id, adminId]
-  );
 
-  return result.rows[0];
+export const approveOpportunity = async (id, admin) => {
+  const client = await pool.connect();
+
+  try {
+    await client.query('BEGIN');
+
+    const result = await client.query(
+      `
+        UPDATE opportunities
+        SET
+          status = 'approved',
+          reviewed_by = $2,
+          reviewed_at = NOW(),
+          rejection_reason = NULL,
+          updated_at = NOW()
+        WHERE id = $1
+          AND status = 'pending'
+        RETURNING *
+      `,
+      [id, admin.id]
+    );
+
+    const opportunity = result.rows[0];
+
+    if (!opportunity) {
+      await client.query('ROLLBACK');
+      return null;
+    }
+
+    await createAdminActivityLog(
+      {
+        adminId: admin.id,
+        adminName: admin.full_name,
+        adminEmail: admin.email,
+        adminRole: admin.admin_role_name,
+        action: 'opportunity_approved',
+        module: 'opportunities',
+        description: `Approved the opportunity "${opportunity.title}".`,
+        targetId: opportunity.id,
+        targetName: opportunity.title,
+        metadata: {
+          previousStatus: 'pending',
+          newStatus: 'approved',
+        },
+      },
+      client
+    );
+
+    await client.query('COMMIT');
+
+    return opportunity;
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally {
+    client.release();
+  }
 };
 
 
-export const rejectOpportunity = async (id, adminId, reason) => {
-  const result = await pool.query(
-    `
-      UPDATE opportunities
-      SET
-        status = 'rejected',
-        reviewed_by = $2,
-        reviewed_at = NOW(),
-        rejection_reason = $3,
-        updated_at = NOW()
-      WHERE id = $1
-        AND status = 'pending'
-      RETURNING *
-    `,
-    [id, adminId, reason]
-  );
+export const rejectOpportunity = async (id, admin, reason) => {
+  const client = await pool.connect();
 
-  return result.rows[0];
+  try {
+    await client.query('BEGIN');
+
+    const result = await client.query(
+      `
+        UPDATE opportunities
+        SET
+          status = 'rejected',
+          reviewed_by = $2,
+          reviewed_at = NOW(),
+          rejection_reason = $3,
+          updated_at = NOW()
+        WHERE id = $1
+          AND status = 'pending'
+        RETURNING *
+      `,
+      [id, admin.id, reason]
+    );
+
+    const opportunity = result.rows[0];
+
+    if (!opportunity) {
+      await client.query('ROLLBACK');
+      return null;
+    }
+
+    await createAdminActivityLog(
+      {
+        adminId: admin.id,
+        adminName: admin.full_name,
+        adminEmail: admin.email,
+        adminRole: admin.admin_role_name,
+        action: 'opportunity_rejected',
+        module: 'opportunities',
+        description: `Rejected the opportunity "${opportunity.title}".`,
+        targetId: opportunity.id,
+        targetName: opportunity.title,
+        metadata: {
+          previousStatus: 'pending',
+          newStatus: 'rejected',
+          rejectionReason: reason,
+        },
+      },
+      client
+    );
+
+    await client.query('COMMIT');
+
+    return opportunity;
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally {
+    client.release();
+  }
 };
-
 
 export const getAllOpportunities = async (
   status,
@@ -205,25 +285,75 @@ export const getUserById = async (id) => {
 };
 
 
-export const updateUserStatus = async (id, isActive) => {
-  const result = await pool.query(
-    `
-      UPDATE users
-      SET
-        is_active = $2,
-        updated_at = NOW()
-      WHERE id = $1
-      RETURNING
-        id,
-        full_name,
-        email,
-        role,
-        is_active
-    `,
-    [id, isActive]
-  );
+export const updateUserStatus = async (id, isActive, admin) => {
+  const client = await pool.connect();
 
-  return result.rows[0];
+  try {
+    await client.query('BEGIN');
+
+    const userResult = await client.query(
+      `
+        SELECT id, full_name, email, role, is_active
+        FROM users
+        WHERE id = $1
+        FOR UPDATE
+      `,
+      [id]
+    );
+
+    const existingUser = userResult.rows[0];
+
+    if (!existingUser) {
+      await client.query('ROLLBACK');
+      return null;
+    }
+
+    const result = await client.query(
+      `
+        UPDATE users
+        SET is_active = $2
+        WHERE id = $1
+        RETURNING id, full_name, email, role, is_active
+      `,
+      [id, isActive]
+    );
+
+    const updatedUser = result.rows[0];
+
+    if (existingUser.is_active !== isActive) {
+      const action = isActive ? 'user_activated' : 'user_deactivated';
+
+      await createAdminActivityLog(
+        {
+          adminId: admin.id,
+          adminName: admin.full_name,
+          adminEmail: admin.email,
+          adminRole: admin.admin_role_name,
+          action,
+          module: 'users',
+          description: `${isActive ? 'Activated' : 'Deactivated'} the account of ${updatedUser.full_name}.`,
+          targetId: updatedUser.id,
+          targetName: updatedUser.full_name,
+          targetEmail: updatedUser.email,
+          targetRole: updatedUser.role,
+          metadata: {
+            previousStatus: existingUser.is_active,
+            newStatus: isActive,
+          },
+        },
+        client
+      );
+    }
+
+    await client.query('COMMIT');
+
+    return updatedUser;
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally {
+    client.release();
+  }
 };
 
 
@@ -254,35 +384,190 @@ export const getPendingEmployers = async () => {
   return result.rows;
 };
 
+export const getAllEmployers = async (
+  search,
+  status,
+  sort,
+  page = 1,
+  limit = 10
+) => {
+  const offset = (page - 1) * limit;
+  const filters = `
+    WHERE users.role = 'employer'
+      AND (
+        $1::text IS NULL
+        OR employer_profiles.company_name ILIKE '%' || $1 || '%'
+        OR employer_profiles.industry ILIKE '%' || $1 || '%'
+        OR users.full_name ILIKE '%' || $1 || '%'
+        OR users.email ILIKE '%' || $1 || '%'
+        OR employer_profiles.location ILIKE '%' || $1 || '%'
+      )
+      AND (
+        $2::text IS NULL
+        OR (
+          $2 = 'verified'
+          AND users.is_active = TRUE
+          AND employer_profiles.verification_status = 'verified'
+        )
+        OR (
+          $2 = 'unverified'
+          AND users.is_active = TRUE
+          AND employer_profiles.verification_status IN ('pending', 'rejected')
+        )
+        OR ($2 = 'suspended' AND users.is_active = FALSE)
+      )
+  `;
+  const values = [search, status];
+  const sortDirection = sort === 'oldest' ? 'ASC' : 'DESC';
+
+  const countResult = await pool.query(
+    `
+      SELECT COUNT(*)
+      FROM employer_profiles
+      INNER JOIN users
+        ON employer_profiles.user_id = users.id
+      ${filters}
+    `,
+    values
+  );
+
+  const result = await pool.query(
+    `
+      SELECT
+        users.id AS user_id,
+        users.full_name,
+        users.email,
+        users.is_active,
+        users.created_at AS registered_at,
+        employer_profiles.company_name,
+        employer_profiles.company_description,
+        employer_profiles.industry,
+        employer_profiles.website_url,
+        employer_profiles.location,
+        employer_profiles.logo_url,
+        employer_profiles.verification_status,
+        employer_profiles.verified_at,
+        COALESCE(opportunity_counts.listings_count, 0)::int AS listings_count
+      FROM employer_profiles
+      INNER JOIN users
+        ON employer_profiles.user_id = users.id
+      LEFT JOIN (
+        SELECT employer_id, COUNT(*)::int AS listings_count
+        FROM opportunities
+        GROUP BY employer_id
+      ) AS opportunity_counts
+        ON opportunity_counts.employer_id = users.id
+      ${filters}
+      ORDER BY users.created_at ${sortDirection}, employer_profiles.company_name ASC
+      LIMIT $3 OFFSET $4
+    `,
+    [...values, limit, offset]
+  );
+
+  return {
+    employers: result.rows,
+    total: Number(countResult.rows[0].count),
+  };
+};
+
 
 
 export const updateEmployerVerification = async (
   userId,
-  adminId,
+  admin,
   status,
   reason = null
 ) => {
-  const result = await pool.query(
-    `
-      UPDATE employer_profiles
-      SET
-        verification_status = $3::varchar,
-        reviewed_by = $2,
-        reviewed_at = NOW(),
-        verified_at = CASE
-          WHEN $3::varchar = 'verified' THEN NOW()
-          ELSE NULL
-        END,
-        rejection_reason = $4,
-        updated_at = NOW()
-      WHERE user_id = $1
-        AND verification_status = 'pending'
-      RETURNING *
-    `,
-    [userId, adminId, status, reason]
-  );
+  const client = await pool.connect();
 
-  return result.rows[0];
+  try {
+    await client.query('BEGIN');
+
+    const existingResult = await client.query(
+      `
+        SELECT
+          employer_profiles.user_id,
+          employer_profiles.company_name,
+          employer_profiles.verification_status,
+          users.full_name,
+          users.email
+        FROM employer_profiles
+        INNER JOIN users
+          ON users.id = employer_profiles.user_id
+        WHERE employer_profiles.user_id = $1
+          AND employer_profiles.verification_status = 'pending'
+        FOR UPDATE OF employer_profiles
+      `,
+      [userId]
+    );
+
+    const existingEmployer = existingResult.rows[0];
+
+    if (!existingEmployer) {
+      await client.query('ROLLBACK');
+      return null;
+    }
+
+    const result = await client.query(
+      `
+        UPDATE employer_profiles
+        SET
+          verification_status = $3::varchar,
+          reviewed_by = $2,
+          reviewed_at = NOW(),
+          verified_at = CASE
+            WHEN $3::varchar = 'verified' THEN NOW()
+            ELSE NULL
+          END,
+          rejection_reason = $4,
+          updated_at = NOW()
+        WHERE user_id = $1
+          AND verification_status = 'pending'
+        RETURNING *
+      `,
+      [userId, admin.id, status, reason]
+    );
+
+    const employer = result.rows[0];
+
+    if (!employer) {
+      await client.query('ROLLBACK');
+      return null;
+    }
+
+    const isVerified = status === 'verified';
+
+    await createAdminActivityLog(
+      {
+        adminId: admin.id,
+        adminName: admin.full_name,
+        adminEmail: admin.email,
+        adminRole: admin.admin_role_name,
+        action: isVerified ? 'employer_verified' : 'employer_rejected',
+        module: 'employers',
+        description: `${isVerified ? 'Verified' : 'Rejected'} employer "${existingEmployer.company_name}".`,
+        targetId: existingEmployer.user_id,
+        targetName: existingEmployer.company_name,
+        targetEmail: existingEmployer.email,
+        targetRole: 'employer',
+        metadata: {
+          previousStatus: existingEmployer.verification_status,
+          newStatus: status,
+          rejectionReason: reason,
+        },
+      },
+      client
+    );
+
+    await client.query('COMMIT');
+
+    return employer;
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally {
+    client.release();
+  }
 };
 
 
@@ -307,22 +592,74 @@ export const getAllConsultingEnquiries = async (status) => {
 };
 
 
-export const updateConsultingEnquiryStatus = async (id, status) => {
-  const result = await pool.query(
-    `
-      UPDATE consulting_enquiries
-      SET
-        status = $2,
-        updated_at = NOW()
-      WHERE id = $1
-      RETURNING *
-    `,
-    [id, status]
-  );
+export const updateConsultingEnquiryStatus = async (id, status, admin) => {
+  const client = await pool.connect();
 
-  return result.rows[0];
+  try {
+    await client.query('BEGIN');
+
+    const existingResult = await client.query(
+      `
+        SELECT id, status
+        FROM consulting_enquiries
+        WHERE id = $1
+        FOR UPDATE
+      `,
+      [id]
+    );
+
+    const existingEnquiry = existingResult.rows[0];
+
+    if (!existingEnquiry) {
+      await client.query('ROLLBACK');
+      return null;
+    }
+
+    const result = await client.query(
+      `
+        UPDATE consulting_enquiries
+        SET
+          status = $2,
+          updated_at = NOW()
+        WHERE id = $1
+        RETURNING *
+      `,
+      [id, status]
+    );
+
+    const enquiry = result.rows[0];
+
+    if (existingEnquiry.status !== status) {
+      await createAdminActivityLog(
+        {
+          adminId: admin.id,
+          adminName: admin.full_name,
+          adminEmail: admin.email,
+          adminRole: admin.admin_role_name,
+          action: 'consulting_enquiry_status_updated',
+          module: 'consulting_enquiries',
+          description: `Changed the status of consulting enquiry ${id} from ${existingEnquiry.status} to ${status}.`,
+          targetId: enquiry.id,
+          targetName: `Consulting enquiry ${id}`,
+          metadata: {
+            previousStatus: existingEnquiry.status,
+            newStatus: status,
+          },
+        },
+        client
+      );
+    }
+
+    await client.query('COMMIT');
+
+    return enquiry;
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally {
+    client.release();
+  }
 };
-
 
 export const getAdminDashboardStats = async () => {
   const result = await pool.query(`

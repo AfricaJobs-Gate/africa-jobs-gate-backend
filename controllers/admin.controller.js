@@ -7,6 +7,7 @@ import {
   getUserById,
   updateUserStatus,
   getPendingEmployers,
+  getAllEmployers,
   updateEmployerVerification,
   getAllConsultingEnquiries,
   updateConsultingEnquiryStatus,
@@ -23,6 +24,10 @@ import {
   updateCategory,
   updateCategoryStatus,
 } from '../models/category.model.js';
+
+import {
+  getAdminActivityLogs,
+} from '../models/adminActivityLog.model.js';
 
 export const fetchPendingOpportunities = async (req, res) => {
   try {
@@ -47,9 +52,8 @@ export const fetchPendingOpportunities = async (req, res) => {
 export const approveOpportunityByAdmin = async (req, res) => {
   try {
     const { id } = req.params;
-    const adminId = req.user.id;
 
-    const opportunity = await approveOpportunity(id, adminId);
+    const opportunity = await approveOpportunity(id, req.user);
 
     if (!opportunity) {
       return res.status(404).json({
@@ -86,11 +90,7 @@ export const rejectOpportunityByAdmin = async (req, res) => {
       });
     }
 
-    const opportunity = await rejectOpportunity(
-      id,
-      adminId,
-      reason.trim()
-    );
+    const opportunity = await rejectOpportunity(id, req.user, reason.trim());
 
     if (!opportunity) {
       return res.status(404).json({
@@ -266,7 +266,7 @@ export const changeUserStatus = async (req, res) => {
       });
     }
 
-    const user = await updateUserStatus(id, is_active);
+    const user = await updateUserStatus(id, is_active, req.user);
 
     if (!user) {
       return res.status(404).json({
@@ -310,12 +310,102 @@ export const fetchPendingEmployers = async (req, res) => {
   }
 };
 
+export const fetchAllEmployers = async (req, res) => {
+  try {
+    const rawSearch = req.query.search;
+    const rawStatus = req.query.status;
+    const rawSort = req.query.sort;
+
+    if (
+      (rawSearch !== undefined && typeof rawSearch !== 'string') ||
+      (rawStatus !== undefined && typeof rawStatus !== 'string') ||
+      (rawSort !== undefined && typeof rawSort !== 'string')
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid employer filters.',
+      });
+    }
+
+    const search = rawSearch?.trim() || null;
+    const status = rawStatus?.trim() || null;
+    const sort = rawSort?.trim() || 'newest';
+    const allowedStatuses = ['verified', 'unverified', 'suspended'];
+
+    if (search && search.length > 100) {
+      return res.status(400).json({
+        success: false,
+        message: 'Search must be 100 characters or fewer.',
+      });
+    }
+
+    if (status && !allowedStatuses.includes(status)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid employer status filter.',
+      });
+    }
+
+    if (!['newest', 'oldest'].includes(sort)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Sort must be newest or oldest.',
+      });
+    }
+
+    const rawPage = req.query.page;
+    const rawLimit = req.query.limit;
+    const pageValue = rawPage === undefined ? 1 : Number(rawPage);
+    const limitValue = rawLimit === undefined ? 10 : Number(rawLimit);
+
+    if (
+      (rawPage !== undefined && typeof rawPage !== 'string') ||
+      (rawLimit !== undefined && typeof rawLimit !== 'string') ||
+      !Number.isSafeInteger(pageValue) ||
+      pageValue < 1 ||
+      !Number.isSafeInteger(limitValue) ||
+      limitValue < 1
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: 'Page and limit must be positive integers.',
+      });
+    }
+
+    const page = pageValue;
+    const limit = Math.min(50, limitValue);
+    const { employers, total } = await getAllEmployers(
+      search,
+      status,
+      sort,
+      page,
+      limit
+    );
+
+    res.status(200).json({
+      success: true,
+      count: employers.length,
+      total,
+      currentPage: page,
+      totalPages: Math.ceil(total / limit),
+      limit,
+      data: employers,
+    });
+  } catch (error) {
+    console.error('Error fetching employers:', error.message);
+
+    res.status(500).json({
+      success: false,
+      message: 'Failed to fetch employers.',
+    });
+  }
+};
+
 
 export const reviewEmployer = async (req, res) => {
   try {
     const { id } = req.params;
     const { status, reason } = req.body || {};
-    const adminId = req.user.id;
 
     if (!['verified', 'rejected'].includes(status)) {
       return res.status(400).json({
@@ -334,12 +424,12 @@ export const reviewEmployer = async (req, res) => {
   });
 }
 
-    const employer = await updateEmployerVerification(
-      id,
-      adminId,
-      status,
-      status === 'rejected' ? reason.trim() : null
-    );
+  const employer = await updateEmployerVerification(
+    id,
+    req.user,
+    status,
+    reason
+  );
 
     if (!employer) {
       return res.status(404).json({
@@ -409,7 +499,7 @@ export const changeConsultingEnquiryStatus = async (req, res) => {
       });
     }
 
-    const enquiry = await updateConsultingEnquiryStatus(id, status);
+    const enquiry = await updateConsultingEnquiryStatus(id, status, req.user);
 
     if (!enquiry) {
       return res.status(404).json({
@@ -722,10 +812,11 @@ export const createAdminCategory = async (req, res) => {
     }
 
     const category = await createCategory(
-      cleanName,
-      slug,
-      description?.trim() || null
-    );
+  cleanName,
+  slug,
+  description?.trim() || null,
+  req.user
+);
 
     res.status(201).json({
       success: true,
@@ -785,12 +876,13 @@ export const updateAdminCategory = async (req, res) => {
       });
     }
 
-    const category = await updateCategory(
-      id,
-      cleanName,
-      slug,
-      description?.trim() || null
-    );
+   const category = await updateCategory(
+  id,
+  cleanName,
+  slug,
+  description?.trim() || null,
+  req.user
+);
 
     if (!category) {
       return res.status(404).json({
@@ -833,7 +925,8 @@ export const changeAdminCategoryStatus = async (req, res) => {
       });
     }
 
-    const category = await updateCategoryStatus(id, isActive);
+    
+    const category = await updateCategoryStatus(id, isActive, req.user);
 
     if (!category) {
       return res.status(404).json({
@@ -853,6 +946,75 @@ export const changeAdminCategoryStatus = async (req, res) => {
     res.status(500).json({
       success: false,
       message: 'Failed to update category status.',
+    });
+  }
+};
+
+export const fetchAdminActivityLogs = async (req, res) => {
+  try {
+    const {
+      search,
+      adminId,
+      module,
+      action,
+      startDate,
+      endDate,
+      page,
+      limit,
+    } = req.query;
+
+    if (
+      startDate &&
+      Number.isNaN(Date.parse(startDate))
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid start date.',
+      });
+    }
+
+    if (
+      endDate &&
+      Number.isNaN(Date.parse(endDate))
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid end date.',
+      });
+    }
+
+    if (
+      startDate &&
+      endDate &&
+      new Date(startDate) > new Date(endDate)
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: 'Start date cannot be after end date.',
+      });
+    }
+
+    const result = await getAdminActivityLogs({
+      search,
+      adminId,
+      module,
+      action,
+      startDate,
+      endDate,
+      page,
+      limit,
+    });
+
+    return res.status(200).json({
+      success: true,
+      ...result,
+    });
+  } catch (error) {
+    console.error('Fetch admin activity logs error:', error);
+
+    return res.status(500).json({
+      success: false,
+      message: 'Failed to fetch admin activity logs.',
     });
   }
 };

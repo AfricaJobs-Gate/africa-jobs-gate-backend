@@ -20,12 +20,23 @@ export const protect = async (req, res, next) => {
     const decoded = jwt.verify(token, process.env.JWT_SECRET);
 
     // Check that the account still exists and is active
-    const result = await pool.query(
-      `SELECT id, full_name, email, role, is_active
-       FROM users
-       WHERE id = $1`,
-      [decoded.id]
-    );
+   const result = await pool.query(
+  `
+    SELECT
+      users.id,
+      users.full_name,
+      users.email,
+      users.role,
+      users.is_active,
+      users.admin_role_id,
+      admin_roles.name AS admin_role_name
+    FROM users
+    LEFT JOIN admin_roles
+      ON users.admin_role_id = admin_roles.id
+    WHERE users.id = $1
+  `,
+  [decoded.id]
+);
 
     const user = result.rows[0];
 
